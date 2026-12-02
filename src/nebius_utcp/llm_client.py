@@ -1,17 +1,15 @@
 
-"""Nebius LLM client using the OpenAI-compatible API."""
+"""Nebius Token Factory client for text generation and tool orchestration."""
 
 import logging
-import json
-
-from nebius_utcp.tool_schema import INVENTORY_TOOLS
+from typing import Any
 
 from openai import (
     OpenAI,
-    AuthenticationError,
     APIConnectionError,
     APIStatusError,
     APITimeoutError,
+    AuthenticationError,
 )
 
 from nebius_utcp.config import get_settings
@@ -21,10 +19,10 @@ logger = logging.getLogger(__name__)
 
 
 class NebiusLLMClient:
-    """Client responsible for interacting with Nebius Token Factory."""
+    """Client for Nebius Token Factory's OpenAI-compatible API."""
 
     def __init__(self) -> None:
-        """Initialize the Nebius client using application settings."""
+        """Initialize the client using the application configuration."""
 
         settings = get_settings()
 
@@ -37,8 +35,13 @@ class NebiusLLMClient:
             max_retries=2,
         )
 
+        logger.info(
+            "Nebius client initialized. Model: %s",
+            self.model,
+        )
+
     def generate(self, prompt: str) -> str:
-        """Generate a response from the configured Nebius model."""
+        """Generate a regular text response from Nebius."""
 
         if not prompt or not prompt.strip():
             raise ValueError("Prompt cannot be empty.")
@@ -49,76 +52,27 @@ class NebiusLLMClient:
                 messages=[
                     {
                         "role": "system",
-                        "content": "You are a helpful AI engineering assistant.",
+                        "content": (
+                            "You are a helpful AI engineering assistant."
+                        ),
                     },
                     {
                         "role": "user",
                         "content": prompt,
                     },
                 ],
+                temperature=0,
+                max_tokens=1500,
             )
 
-            message = response.choices[0].message
+            answer = response.choices[0].message.content or ""
 
             logger.info(
-                "LLM request completed. Model: %s",
+                "Text generation completed. Model: %s",
                 self.model,
             )
 
-            return message.content or ""
-
-        except APIStatusError:
-            logger.exception("Nebius API returned an error.")
-            raise
-
-        except (APIConnectionError, APITimeoutError):
-            logger.exception("Unable to connect to Nebius.")
-            raise
-
-    def close(self) -> None:
-        """Release the underlying HTTP client resources."""
-
-        self.client.close()
-
-    
-    def request_tool_call(
-        self,
-        user_message: str,
-        tools: list[dict],
-    ):
-        """Ask the model to select an available tool."""
-
-        if not user_message or not user_message.strip():
-            raise ValueError("User message cannot be empty.")
-
-        if not tools:
-            raise ValueError("At least one tool must be provided.")
-
-        try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are an AI assistant with access to external "
-                            "tools. Select an appropriate tool when required. "
-                            "Never invent tool names, arguments, or API results. "
-                            "Only use the tools provided in the request."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": user_message,
-                    },
-                ],
-                tools=tools,
-                tool_choice="auto",
-                temperature=0,
-                max_tokens=1024,
-            )
-
-            return response.choices[0].message
+            return answer
 
         except AuthenticationError:
             logger.exception("Nebius authentication failed.")
@@ -132,17 +86,81 @@ class NebiusLLMClient:
             logger.exception("Nebius connection or timeout failed.")
             raise
 
-        
+    def request_tool_call(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ):
+        """Request the next assistant response in a tool-calling cycle.
+
+        Args:
+            messages: Complete conversation history. This includes
+                system, user, assistant and tool messages.
+            tools: OpenAI-compatible function definitions generated
+                from the registered UTCP tools.
+
+        Returns:
+            The assistant message, which may contain tool calls or
+            a final natural-language response.
+
+        Raises:
+            ValueError: If messages or tools are empty.
+            RuntimeError: If Nebius returns an invalid response.
+        """
+
+        if not messages:
+            raise ValueError("Conversation messages cannot be empty.")
+
+        if not tools:
+            raise ValueError("At least one tool must be provided.")
+
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                tools=tools,
+                tool_choice="auto",
+                temperature=0,
+                max_tokens=2048,
+            )
+
+            if not response.choices:
+                raise RuntimeError(
+                    "Nebius returned no completion choices."
+                )
+
+            assistant_message = response.choices[0].message
+
+            logger.info(
+                "Nebius orchestration request completed. "
+                "Tool calls: %d",
+                len(assistant_message.tool_calls or []),
+            )
+
+            return assistant_message
+
+        except AuthenticationError:
+            logger.exception("Nebius authentication failed.")
+            raise
+
+        except APIStatusError:
+            logger.exception("Nebius API returned an error.")
+            raise
+
+        except (APIConnectionError, APITimeoutError):
+            logger.exception("Nebius connection or timeout failed.")
+            raise
+
     def generate_tool_result_response(
         self,
-        assistant_message,
-        tool_results: list[dict],
+        assistant_message: Any,
+        tool_results: list[dict[str, str]],
     ) -> str:
-        """Generate a final answer grounded in executed UTCP tool results.
+        """Generate a final response using previously executed tool results.
 
-        The model receives the original assistant tool-call message and
-        corresponding tool responses. It must summarize those results
-        instead of initiating another tool call.
+        Retained for compatibility with the earlier single-round
+        orchestration implementation. The current multi-step agent
+        generates its final response directly through request_tool_call().
         """
 
         if not tool_results:
@@ -152,19 +170,10 @@ class NebiusLLMClient:
             {
                 "role": "system",
                 "content": (
-                    "You are an AI research assistant. "
-                    "You have received the results of external API calls. "
-                    "Your task is to produce the final answer using only "
-                    "the information contained in those results. "
+                    "Answer using only the actual tool results. "
+                    "Do not invent information. "
                     "Do not request additional tools. "
-                    "Do not say that you will search, investigate, or "
-                    "broaden the search. "
-                    "Do not invent missing information. "
-                    "If information is unavailable, explicitly say so. "
-                    "Present the results clearly with titles, authors, "
-                    "publication years, and relevant identifiers where "
-                    "available. "
-                    "Finish the task in this response."
+                    "Provide a complete final answer."
                 ),
             },
             {
@@ -201,26 +210,17 @@ class NebiusLLMClient:
                 max_tokens=2000,
             )
 
-            final_message = response.choices[0].message
-
-            # A final-answer request should not initiate another tool cycle.
-            if getattr(final_message, "tool_calls", None):
+            if not response.choices:
                 raise RuntimeError(
-                    "The model attempted another tool call instead of "
-                    "generating the final answer."
+                    "Nebius returned no final completion choices."
                 )
 
-            answer = final_message.content
+            answer = response.choices[0].message.content
 
             if not answer or not answer.strip():
                 raise RuntimeError(
                     "Nebius returned an empty final response."
                 )
-
-            logger.info(
-                "Final response generated successfully. Model: %s",
-                self.model,
-            )
 
             return answer.strip()
 
@@ -236,51 +236,9 @@ class NebiusLLMClient:
             logger.exception("Nebius connection or timeout failed.")
             raise
 
+    def close(self) -> None:
+        """Release the underlying HTTP client resources."""
 
+        self.client.close()
 
-
-def main() -> None:
-    """Run a basic interactive-independent connectivity demonstration."""
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(levelname)s: %(message)s",
-    )
-
-    llm = NebiusLLMClient()
-
-    try:
-        response = llm.generate(
-            "Explain what an API is in two simple sentences."
-        )
-
-        print("\nNemotron response:")
-        print(response)
-
-        # Ask Nemotron to identify the appropriate function call.
-        message = llm.request_tool_call(
-            user_message="How many laptops are available?",
-            tools=INVENTORY_TOOLS,
-        )
-
-        print("\nModel response:")
-
-        # Check whether the model requested a function call.
-        if message.tool_calls:
-            for tool_call in message.tool_calls:
-                function_name = tool_call.function.name
-                arguments = json.loads(tool_call.function.arguments or "{}")
-
-                print(f"Function selected: {function_name}")
-                print(f"Arguments generated: {arguments}")
-
-        else:
-            print(f"Model answered directly: {message.content}")
-
-
-    finally:
-        llm.close()
-
-
-if __name__ == "__main__":
-    main()
+        logger.info("Nebius client closed.")

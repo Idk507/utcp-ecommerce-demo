@@ -41,6 +41,17 @@ ALLOWED_TOOL_NAMES = {
     "openlibrary.search_editions_json_search_editions_json_get",
 }
 
+# Maximum number of consecutive tool-execution rounds.
+MAX_TOOL_ROUNDS = 5
+
+# Maximum number of parallel tool calls accepted in one model response.
+MAX_TOOL_CALLS_PER_ROUND = 4
+
+# Maximum amount of data passed back to the model per tool call.
+MAX_TOOL_RESULT_CHARS = 12000
+
+
+
 TOOL_DESCRIPTIONS = {
     "openlibrary.search_json_search_json_get": (
         "Search the Open Library book catalogue. Use this tool to find "
@@ -408,8 +419,24 @@ class NebiusUTCPAgent:
 
         return tool_results
 
+    
     async def run(self, user_message: str) -> str:
-        """Run one complete LLM -> UTCP -> LLM interaction."""
+        """Run a multi-step Nebius and UTCP tool orchestration cycle.
+
+        The model can request tools over multiple rounds. Each round's
+        assistant message and tool results are appended to the conversation
+        history so subsequent model requests can use earlier results.
+
+        Args:
+            user_message: Natural-language request from the user.
+
+        Returns:
+            The final natural-language answer from the model.
+
+        Raises:
+            ValueError: If the user message is empty.
+            RuntimeError: If the model exceeds orchestration limits.
+        """
 
         if not user_message or not user_message.strip():
             raise ValueError("User message cannot be empty.")
@@ -418,37 +445,144 @@ class NebiusUTCPAgent:
 
         llm_tools = self.build_llm_tools()
 
-        print("\nSENDING REQUEST TO NEBIUS")
+        # Maintain the full conversation throughout the orchestration.
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are an AI research assistant with access to "
+                    "Open Library API tools through UTCP. "
+                    "Use the supplied tools when external catalogue "
+                    "information is required. "
+                    "You may perform multiple tool calls across multiple "
+                    "rounds. Use previous tool results to determine whether "
+                    "another API call is necessary. "
+                    "Never invent API results, book titles, authors, "
+                    "publication dates, or identifiers. "
+                    "Only use the functions provided to you. "
+                    "When you have sufficient information, stop calling "
+                    "tools and provide a complete final answer. "
+                    "If a tool fails, explain the limitation accurately."
+                ),
+            },
+            {
+                "role": "user",
+                "content": user_message.strip(),
+            },
+        ]
+
+        print("\nSTARTING MULTI-STEP AGENT EXECUTION")
         print("=" * 70)
-        print(user_message)
+        print(f"User request: {user_message}")
 
-        assistant_message = self.llm_client.request_tool_call(
-            user_message=user_message,
-            tools=llm_tools,
-        )
-
-        tool_calls = getattr(assistant_message, "tool_calls", None) or []
-
-        if not tool_calls:
-            # The model may answer directly without invoking a tool.
-            return (
-                getattr(assistant_message, "content", None)
-                or "The model returned no text and did not request a tool."
+        for round_index in range(MAX_TOOL_ROUNDS + 1):
+            print(
+                f"\nMODEL REQUEST - ROUND {round_index + 1}"
             )
 
-        print(f"\nMODEL REQUESTED {len(tool_calls)} TOOL CALL(S)")
+            assistant_message = self.llm_client.request_tool_call(
+                messages=messages,
+                tools=llm_tools,
+            )
 
-        tool_results = await self.execute_tool_calls(assistant_message)
+            tool_calls = (
+                getattr(assistant_message, "tool_calls", None) or []
+            )
 
-        print("\nSENDING TOOL RESULTS BACK TO NEBIUS")
-        print("=" * 70)
+            # No tool calls means the model has produced its final response.
+            if not tool_calls:
+                final_answer = (
+                    getattr(assistant_message, "content", None) or ""
+                ).strip()
 
-        final_answer = self.llm_client.generate_tool_result_response(
-            assistant_message=assistant_message,
-            tool_results=tool_results,
+                if not final_answer:
+                    raise RuntimeError(
+                        "The model returned neither tool calls "
+                        "nor a final text response."
+                    )
+
+                print("\nAGENT COMPLETED")
+                return final_answer
+
+            # Do not permit an additional tool-execution round after
+            # the configured maximum has been reached.
+            if round_index >= MAX_TOOL_ROUNDS:
+                raise RuntimeError(
+                    f"Maximum tool-execution rounds reached: "
+                    f"{MAX_TOOL_ROUNDS}. The model continued requesting "
+                    "tools instead of producing a final answer."
+                )
+
+            if len(tool_calls) > MAX_TOOL_CALLS_PER_ROUND:
+                raise RuntimeError(
+                    f"The model requested {len(tool_calls)} tool calls "
+                    f"in one round. Maximum allowed: "
+                    f"{MAX_TOOL_CALLS_PER_ROUND}."
+                )
+
+            print(
+                f"MODEL REQUESTED {len(tool_calls)} TOOL CALL(S)"
+            )
+
+            # Preserve the assistant's tool-call message in the history.
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": assistant_message.content,
+                    "tool_calls": [
+                        {
+                            "id": call.id,
+                            "type": "function",
+                            "function": {
+                                "name": call.function.name,
+                                "arguments": call.function.arguments,
+                            },
+                        }
+                        for call in tool_calls
+                    ],
+                }
+            )
+
+            # Execute each requested function through UTCP.
+            tool_results = await self.execute_tool_calls(
+                assistant_message
+            )
+
+            # Append actual tool results using the matching call IDs.
+            for result in tool_results:
+                content = result["content"]
+
+                # Bound the amount of tool output sent back to the model.
+                if len(content) > MAX_TOOL_RESULT_CHARS:
+                    content = json.dumps(
+                        {
+                            "truncated": True,
+                            "message": (
+                                "The API result exceeded the configured "
+                                "size limit. Only a preview is provided."
+                            ),
+                            "preview": content[:MAX_TOOL_RESULT_CHARS],
+                        },
+                        ensure_ascii=False,
+                    )
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": result["tool_call_id"],
+                        "content": content,
+                    }
+                )
+
+            print(
+                f"ROUND {round_index + 1} COMPLETED. "
+                f"Tool results added to conversation history."
+            )
+
+        raise RuntimeError(
+            "Agent execution ended without producing a final response."
         )
 
-        return final_answer
 
     async def close(self) -> None:
         """Close UTCP and Nebius resources safely."""
