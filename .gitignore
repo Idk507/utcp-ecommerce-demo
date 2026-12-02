@@ -1,1 +1,3 @@
 .venv
+.env
+src\nebius_utcp_learning.egg-info

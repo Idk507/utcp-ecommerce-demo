@@ -4,7 +4,7 @@
 import logging
 import json
 
-from nebius_utcp.tool_schemas import INVENTORY_TOOLS
+from nebius_utcp.tool_schema import INVENTORY_TOOLS
 
 from openai import (
     OpenAI,
@@ -79,19 +79,20 @@ class NebiusLLMClient:
 
         self.client.close()
 
-    def request_tool_call(self, user_message: str, tools: list[dict]):
-        """Ask Nemotron to respond using the supplied function definitions.
+    
+    def request_tool_call(
+        self,
+        user_message: str,
+        tools: list[dict],
+    ):
+        """Ask the model to select an available tool."""
 
-        Args:
-            user_message: The user's natural-language request.
-            tools: OpenAI-compatible function tool schemas.
+        if not user_message or not user_message.strip():
+            raise ValueError("User message cannot be empty.")
 
-        Returns:
-            The assistant message returned by the model.
+        if not tools:
+            raise ValueError("At least one tool must be provided.")
 
-        Raises:
-            RuntimeError: If the model request fails.
-        """
         try:
             response = self.client.chat.completions.create(
                 model=self.model,
@@ -99,10 +100,10 @@ class NebiusLLMClient:
                     {
                         "role": "system",
                         "content": (
-                            "You are an inventory assistant. "
-                            "Use the get_inventory function when the user "
-                            "asks about product availability. "
-                            "Do not invent inventory quantities."
+                            "You are an AI assistant with access to external "
+                            "tools. Select an appropriate tool when required. "
+                            "Never invent tool names, arguments, or API results. "
+                            "Only use the tools provided in the request."
                         ),
                     },
                     {
@@ -113,16 +114,88 @@ class NebiusLLMClient:
                 tools=tools,
                 tool_choice="auto",
                 temperature=0,
-                max_tokens=512,
+                max_tokens=1024,
             )
 
             return response.choices[0].message
 
-        except Exception as exc:
-            # Avoid exposing credentials or internal request details.
-            raise RuntimeError(
-                "Failed to request a tool call from Nebius."
-            ) from exc
+        except AuthenticationError:
+            logger.exception("Nebius authentication failed.")
+            raise
+
+        except APIStatusError:
+            logger.exception("Nebius API returned an error.")
+            raise
+
+        except (APIConnectionError, APITimeoutError):
+            logger.exception("Nebius connection or timeout failed.")
+            raise
+
+    def generate_tool_result_response(
+        self,
+        assistant_message,
+        tool_results: list[dict],
+    ) -> str:
+        """Send executed tool results back to the model."""
+
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Answer the user using the actual tool results. "
+                    "Do not invent information that is absent from the results. "
+                    "If a tool fails or returns no useful information, "
+                    "explain that limitation."
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": assistant_message.content,
+                "tool_calls": [
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {
+                            "name": call.function.name,
+                            "arguments": call.function.arguments,
+                        },
+                    }
+                    for call in assistant_message.tool_calls
+                ],
+            },
+        ]
+
+        for result in tool_results:
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": result["tool_call_id"],
+                    "content": result["content"],
+                }
+            )
+
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                temperature=0,
+                max_tokens=1500,
+            )
+
+            return response.choices[0].message.content or ""
+
+        except AuthenticationError:
+            logger.exception("Nebius authentication failed.")
+            raise
+
+        except APIStatusError:
+            logger.exception("Nebius API returned an error.")
+            raise
+
+        except (APIConnectionError, APITimeoutError):
+            logger.exception("Nebius connection or timeout failed.")
+            raise
+
 
 
 def main() -> None:
