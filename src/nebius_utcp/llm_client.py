@@ -8,6 +8,7 @@ from nebius_utcp.tool_schema import INVENTORY_TOOLS
 
 from openai import (
     OpenAI,
+    AuthenticationError,
     APIConnectionError,
     APIStatusError,
     APITimeoutError,
@@ -131,21 +132,39 @@ class NebiusLLMClient:
             logger.exception("Nebius connection or timeout failed.")
             raise
 
+        
     def generate_tool_result_response(
         self,
         assistant_message,
         tool_results: list[dict],
     ) -> str:
-        """Send executed tool results back to the model."""
+        """Generate a final answer grounded in executed UTCP tool results.
+
+        The model receives the original assistant tool-call message and
+        corresponding tool responses. It must summarize those results
+        instead of initiating another tool call.
+        """
+
+        if not tool_results:
+            raise ValueError("Tool results cannot be empty.")
 
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "Answer the user using the actual tool results. "
-                    "Do not invent information that is absent from the results. "
-                    "If a tool fails or returns no useful information, "
-                    "explain that limitation."
+                    "You are an AI research assistant. "
+                    "You have received the results of external API calls. "
+                    "Your task is to produce the final answer using only "
+                    "the information contained in those results. "
+                    "Do not request additional tools. "
+                    "Do not say that you will search, investigate, or "
+                    "broaden the search. "
+                    "Do not invent missing information. "
+                    "If information is unavailable, explicitly say so. "
+                    "Present the results clearly with titles, authors, "
+                    "publication years, and relevant identifiers where "
+                    "available. "
+                    "Finish the task in this response."
                 ),
             },
             {
@@ -179,10 +198,31 @@ class NebiusLLMClient:
                 model=self.model,
                 messages=messages,
                 temperature=0,
-                max_tokens=1500,
+                max_tokens=2000,
             )
 
-            return response.choices[0].message.content or ""
+            final_message = response.choices[0].message
+
+            # A final-answer request should not initiate another tool cycle.
+            if getattr(final_message, "tool_calls", None):
+                raise RuntimeError(
+                    "The model attempted another tool call instead of "
+                    "generating the final answer."
+                )
+
+            answer = final_message.content
+
+            if not answer or not answer.strip():
+                raise RuntimeError(
+                    "Nebius returned an empty final response."
+                )
+
+            logger.info(
+                "Final response generated successfully. Model: %s",
+                self.model,
+            )
+
+            return answer.strip()
 
         except AuthenticationError:
             logger.exception("Nebius authentication failed.")
@@ -195,6 +235,7 @@ class NebiusLLMClient:
         except (APIConnectionError, APITimeoutError):
             logger.exception("Nebius connection or timeout failed.")
             raise
+
 
 
 

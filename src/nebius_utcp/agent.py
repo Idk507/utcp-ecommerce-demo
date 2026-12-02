@@ -1,5 +1,19 @@
 
-"""Orchestrate Nebius DeepSeek and dynamically discovered UTCP tools."""
+"""End-to-end Nebius + UTCP agent using the Open Library API.
+
+Flow:
+    1. Register the Open Library OpenAPI document with UTCP.
+    2. Discover the available tools.
+    3. Expose an explicit allowlist of read-only tools to Nebius.
+    4. Let the LLM select a tool and generate its arguments.
+    5. Execute the selected tool through UTCP.
+    6. Send the real tool results back to the LLM.
+    7. Return a natural-language response.
+
+Run from the project root:
+    $env:PYTHONPATH = "src"
+    python -m nebius_utcp.agent
+"""
 
 import asyncio
 import json
@@ -15,108 +29,142 @@ from nebius_utcp.llm_client import NebiusLLMClient
 
 logger = logging.getLogger(__name__)
 
-OPEN_LIBRARY_SPEC_URL = "https://openlibrary.org/openapi.json"
+# Open Library's verified OpenAPI document.
+OPENLIBRARY_OPENAPI_URL = "https://openlibrary.org/openapi.json"
+
+# Explicit allowlist: only expose read-oriented search operations.
+# Do not expose every discovered endpoint to the LLM.
+ALLOWED_TOOL_NAMES = {
+    "openlibrary.search_json_search_json_get",
+    "openlibrary.search_subjects_json_search_subjects_json_get",
+    "openlibrary.search_authors_json_search_authors_json_get",
+    "openlibrary.search_editions_json_search_editions_json_get",
+}
+
+TOOL_DESCRIPTIONS = {
+    "openlibrary.search_json_search_json_get": (
+        "Search the Open Library book catalogue. Use this tool to find "
+        "books by topic, title, author, or keywords. Supply the search "
+        "query using the parameters defined in the tool schema."
+    ),
+    "openlibrary.search_subjects_json_search_subjects_json_get": (
+        "Search Open Library subject categories. Use this to discover "
+        "books and catalogue subjects related to a topic."
+    ),
+    "openlibrary.search_authors_json_search_authors_json_get": (
+        "Search Open Library authors by name."
+    ),
+    "openlibrary.search_editions_json_search_editions_json_get": (
+        "Search Open Library book editions and publication information."
+    ),
+}
 
 
 class NebiusUTCPAgent:
-    """Connect Nebius tool selection with UTCP tool execution."""
+    """Orchestrate Nebius function calling and UTCP tool execution."""
 
-    def __init__(
-        self,
-        llm_client: NebiusLLMClient,
-        utcp_client: UtcpClient,
-    ) -> None:
-        """Initialize the agent with existing clients."""
+    def __init__(self) -> None:
+        """Initialize the LLM client and empty UTCP state."""
 
-        self.llm_client = llm_client
-        self.utcp_client = utcp_client
+        self.llm_client = NebiusLLMClient()
+        self.utcp_client: UtcpClient | None = None
 
-        # Maps LLM-compatible names back to original UTCP names.
-        self.tool_name_mapping: dict[str, str] = {}
-
-        # Contains only tools that are allowed to be exposed to the LLM.
+        # Original UTCP tool objects indexed by their fully qualified names.
         self.registered_tools: dict[str, Any] = {}
 
-    async def register_openlibrary(self) -> None:
-        """Discover and register Open Library API tools."""
+        # Maps model-facing function names to original UTCP tool names.
+        self.tool_name_mapping: dict[str, str] = {}
+
+    async def initialize(self) -> None:
+        """Create the UTCP client and register the Open Library manual."""
+
+        if self.utcp_client is not None:
+            return
+
+        self.utcp_client = await UtcpClient.create()
 
         manual_template = HttpCallTemplate(
             name="openlibrary",
             call_template_type="http",
-            url=OPEN_LIBRARY_SPEC_URL,
+            url=OPENLIBRARY_OPENAPI_URL,
             http_method="GET",
             content_type="application/json",
         )
 
-        logger.info("Registering Open Library manual.")
-
-        result = await self.utcp_client.register_manual(
-            manual_template
-        )
-
-        if not result.success:
-            raise RuntimeError(
-                f"Open Library registration failed: {result.errors}"
+        try:
+            registration = await self.utcp_client.register_manual(
+                manual_template
             )
 
-        discovered_tools = result.manual.tools
-
-        self.registered_tools.clear()
-        self.tool_name_mapping.clear()
-
-        for tool in discovered_tools:
-            template = tool.tool_call_template
-
-            # This POC exposes only HTTP GET operations.
-            # Write operations are deliberately excluded.
-            http_method = getattr(
-                template,
-                "http_method",
-                "GET",
-            )
-
-            if str(http_method).upper() != "GET":
-                logger.info(
-                    "Skipping non-read-only tool: %s",
-                    tool.name,
-                )
-                continue
-
-            # OpenAI-compatible function names should not contain dots.
-            llm_name = re.sub(
-                r"[^a-zA-Z0-9_-]",
-                "_",
-                tool.name,
-            )[:64]
-
-            if llm_name in self.tool_name_mapping:
-                raise ValueError(
-                    f"Tool-name collision after conversion: {llm_name}"
+            if not registration.success:
+                errors = getattr(registration, "errors", None)
+                raise RuntimeError(
+                    f"Open Library manual registration failed: {errors}"
                 )
 
-            self.registered_tools[llm_name] = tool
-            self.tool_name_mapping[llm_name] = tool.name
+            manual = registration.manual
+            discovered_tools = getattr(manual, "tools", None) or []
 
-        if not self.registered_tools:
-            raise RuntimeError(
-                "No eligible read-only UTCP tools were discovered."
+            if not discovered_tools:
+                raise RuntimeError(
+                    "UTCP registered the manual but discovered no tools."
+                )
+
+            # Clear previous state in case initialization is retried.
+            self.registered_tools.clear()
+            self.tool_name_mapping.clear()
+
+            print("\nDISCOVERED OPEN LIBRARY TOOLS")
+            print("=" * 70)
+
+            for tool in discovered_tools:
+                tool_name = getattr(tool, "name", None)
+
+                if not tool_name:
+                    continue
+
+                print(tool_name)
+
+                if tool_name in ALLOWED_TOOL_NAMES:
+                    self.registered_tools[tool_name] = tool
+
+            if not self.registered_tools:
+                raise RuntimeError(
+                    "None of the allowlisted Open Library tools were "
+                    "discovered. Check the discovered tool names above."
+                )
+
+            print("\nTOOLS APPROVED FOR THE LLM")
+            print("=" * 70)
+
+            for tool_name in self.registered_tools:
+                print(tool_name)
+
+            logger.info(
+                "Open Library registration completed. Approved tools: %d",
+                len(self.registered_tools),
             )
 
-        logger.info(
-            "Registered %d read-only tools for the agent.",
-            len(self.registered_tools),
-        )
+        except Exception:
+            logger.exception("Failed to initialize the UTCP client.")
+            await self.close()
+            raise
 
-    
     @staticmethod
     def _serialize_input_schema(tool: Any) -> dict[str, Any]:
-        """Convert a UTCP input schema into a valid JSON Schema object.
+        """Convert a UTCP input schema into an OpenAI-compatible schema.
 
-        Parameterless endpoints are represented as empty JSON objects.
-        Unsupported schemas raise an error so they can be excluded safely.
+        UTCP input schemas may be Pydantic models. Some schemas contain
+        properties but omit the root-level type. In that case, the root
+        type is inferred as object.
         """
 
-        inputs = tool.inputs
+        inputs = getattr(tool, "inputs", None)
+
+        if inputs is None:
+            raise ValueError(
+                f"Tool {getattr(tool, 'name', '<unknown>')} has no input schema."
+            )
 
         if hasattr(inputs, "model_dump"):
             schema = inputs.model_dump(
@@ -133,252 +181,367 @@ class NebiusUTCPAgent:
             schema = inputs.copy()
         else:
             raise TypeError(
-                f"Unsupported input schema for {tool.name}: "
-                f"{type(inputs).__name__}"
+                f"Unsupported input schema type: {type(inputs).__name__}"
             )
 
         if not isinstance(schema, dict):
-            raise TypeError(
-                f"Input schema for {tool.name} must be a dictionary."
-            )
+            raise TypeError("The serialized input schema must be a dictionary.")
 
+        # The LLM function interface expects an object at the root.
         schema.pop("$schema", None)
 
-        # Some parameterless OpenAPI operations may be represented
-        # with a null or otherwise non-object input schema.
-        if schema.get("type") in (None, "null"):
-            if not schema.get("properties"):
-                return {
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": False,
-                }
+        if "properties" in schema and schema.get("type") is None:
+            schema["type"] = "object"
 
-        if schema.get("type") != "object":
+        if schema.get("type") is None:
             raise ValueError(
-                f"Unsupported root schema type for {tool.name}: "
-                f"{schema.get('type')}"
+                f"Cannot infer root schema type for "
+                f"{getattr(tool, 'name', '<unknown>')}: {schema}"
             )
+
+        if schema["type"] != "object":
+            raise ValueError(
+                f"Tool input schema must be an object, received "
+                f"{schema['type']!r} for "
+                f"{getattr(tool, 'name', '<unknown>')}."
+            )
+
+        schema.setdefault("properties", {})
+        schema.setdefault("additionalProperties", False)
+
+        # Keep the original required list only if it exists.
+        # Do not invent required parameters.
+        if "required" in schema and not isinstance(schema["required"], list):
+            raise ValueError("Schema 'required' must be a list.")
 
         return schema
 
+    @staticmethod
+    def _to_llm_function_name(utcp_tool_name: str) -> str:
+        """Convert a namespaced UTCP tool name into a valid function name."""
 
-    
-    def build_llm_tools(self) -> list[dict[str, Any]]:
-        """Convert supported UTCP tools into LLM function definitions."""
-
-        llm_tools = []
-
-        for llm_name, tool in self.registered_tools.items():
-            try:
-                parameters = self._serialize_input_schema(tool)
-
-                llm_tools.append(
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": llm_name,
-                            "description": (
-                                tool.description
-                                or f"Execute UTCP tool {tool.name}"
-                            ),
-                            "parameters": parameters,
-                        },
-                    }
-                )
-
-            except (TypeError, ValueError) as exc:
-                logger.warning(
-                    "Skipping unsupported tool schema: %s. Reason: %s",
-                    tool.name,
-                    exc,
-                )
-
-        if not llm_tools:
-            raise RuntimeError(
-                "No UTCP tools have schemas compatible with "
-                "the LLM function-calling interface."
-            )
-
-        logger.info(
-            "Exposing %d compatible tools to the LLM.",
-            len(llm_tools),
-        )
-
-        return llm_tools
-
-
-    async def execute_tool(
-        self,
-        llm_tool_name: str,
-        arguments: dict[str, Any],
-    ) -> Any:
-        """Execute an allowlisted UTCP tool asynchronously."""
-
-        if llm_tool_name not in self.tool_name_mapping:
-            raise ValueError(
-                f"Unregistered tool requested: {llm_tool_name}"
-            )
-
-        if not isinstance(arguments, dict):
-            raise ValueError("Tool arguments must be a JSON object.")
-
-        utcp_tool_name = self.tool_name_mapping[llm_tool_name]
-
-        logger.info(
-            "Executing UTCP tool: %s",
+        normalized = re.sub(
+            r"[^a-zA-Z0-9_-]",
+            "_",
             utcp_tool_name,
         )
 
-        return await self.utcp_client.call_tool(
-            tool_name=utcp_tool_name,
-            tool_args=arguments,
-        )
+        # OpenAI-compatible function names have a 64-character limit.
+        if len(normalized) > 64:
+            raise ValueError(
+                f"Function name exceeds 64 characters: {normalized}"
+            )
+
+        return normalized
+
+    def build_llm_tools(self) -> list[dict[str, Any]]:
+        """Build function definitions from the approved UTCP tools."""
+
+        llm_tools: list[dict[str, Any]] = []
+
+        self.tool_name_mapping.clear()
+
+        for utcp_name, tool in self.registered_tools.items():
+            function_name = self._to_llm_function_name(utcp_name)
+            input_schema = self._serialize_input_schema(tool)
+
+            description = TOOL_DESCRIPTIONS.get(
+                utcp_name,
+                getattr(tool, "description", None)
+                or "Execute the corresponding Open Library operation.",
+            )
+
+            llm_tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": function_name,
+                        "description": description,
+                        "parameters": input_schema,
+                    },
+                }
+            )
+
+            self.tool_name_mapping[function_name] = utcp_name
+
+            logger.info(
+                "Prepared LLM function: %s -> %s",
+                function_name,
+                utcp_name,
+            )
+
+            print(f"\nLLM FUNCTION: {function_name}")
+            print(
+                json.dumps(
+                    input_schema,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+
+        if not llm_tools:
+            raise RuntimeError("No valid tools were prepared for Nebius.")
+
+        return llm_tools
+
+    @staticmethod
+    def _parse_tool_arguments(arguments: str) -> dict[str, Any]:
+        """Parse and validate JSON arguments generated by the LLM."""
+
+        try:
+            parsed = json.loads(arguments)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"The LLM returned invalid JSON tool arguments: {exc}"
+            ) from exc
+
+        if not isinstance(parsed, dict):
+            raise ValueError("Tool arguments must be a JSON object.")
+
+        return parsed
+
+    @staticmethod
+    def _serialize_tool_result(result: Any) -> str:
+        """Convert a UTCP result into a safe string for the LLM."""
+
+        try:
+            return json.dumps(
+                result,
+                ensure_ascii=False,
+                default=str,
+            )
+        except (TypeError, ValueError):
+            return str(result)
+
+    async def execute_tool_calls(
+        self,
+        assistant_message: Any,
+    ) -> list[dict[str, str]]:
+        """Execute all tool calls returned by the model through UTCP."""
+
+        if self.utcp_client is None:
+            raise RuntimeError("UTCP client has not been initialized.")
+
+        tool_calls = getattr(assistant_message, "tool_calls", None) or []
+
+        if not tool_calls:
+            return []
+
+        tool_results: list[dict[str, str]] = []
+
+        for tool_call in tool_calls:
+            call_id = tool_call.id
+            function_name = tool_call.function.name
+            raw_arguments = tool_call.function.arguments
+
+            print(f"\nMODEL REQUESTED TOOL: {function_name}")
+            print(f"MODEL ARGUMENTS: {raw_arguments}")
+
+            utcp_tool_name = self.tool_name_mapping.get(function_name)
+
+            if utcp_tool_name is None:
+                error_message = (
+                    f"Tool '{function_name}' is not in the approved "
+                    "UTCP tool mapping."
+                )
+
+                logger.warning(error_message)
+
+                tool_results.append(
+                    {
+                        "tool_call_id": call_id,
+                        "content": json.dumps(
+                            {"error": error_message}
+                        ),
+                    }
+                )
+                continue
+
+            try:
+                arguments = self._parse_tool_arguments(raw_arguments)
+
+                print(f"EXECUTING UTCP TOOL: {utcp_tool_name}")
+
+                result = await self.utcp_client.call_tool(
+                    tool_name=utcp_tool_name,
+                    tool_args=arguments,
+                )
+
+                serialized_result = self._serialize_tool_result(result)
+
+                print("\nUTCP TOOL EXECUTION SUCCEEDED")
+                print(serialized_result[:5000])
+
+                tool_results.append(
+                    {
+                        "tool_call_id": call_id,
+                        "content": serialized_result,
+                    }
+                )
+
+                logger.info(
+                    "UTCP tool executed successfully: %s",
+                    utcp_tool_name,
+                )
+
+            except Exception as exc:
+                logger.exception(
+                    "UTCP tool execution failed: %s",
+                    utcp_tool_name,
+                )
+
+                # Return the failure to the model rather than pretending
+                # that the tool succeeded.
+                tool_results.append(
+                    {
+                        "tool_call_id": call_id,
+                        "content": json.dumps(
+                            {
+                                "error": (
+                                    f"UTCP execution failed for "
+                                    f"{utcp_tool_name}: {type(exc).__name__}"
+                                )
+                            }
+                        ),
+                    }
+                )
+
+        return tool_results
 
     async def run(self, user_message: str) -> str:
-        """Execute a complete LLM-to-UTCP-to-LLM interaction."""
+        """Run one complete LLM -> UTCP -> LLM interaction."""
 
         if not user_message or not user_message.strip():
             raise ValueError("User message cannot be empty.")
 
-        if not self.registered_tools:
-            raise RuntimeError(
-                "Register Open Library tools before running the agent."
-            )
+        await self.initialize()
 
-        # Step 1: Give the discovered tools to the LLM.
         llm_tools = self.build_llm_tools()
 
-        logger.info(
-            "Sending %d tools to Nebius.",
-            len(llm_tools),
-        )
+        print("\nSENDING REQUEST TO NEBIUS")
+        print("=" * 70)
+        print(user_message)
 
         assistant_message = self.llm_client.request_tool_call(
             user_message=user_message,
             tools=llm_tools,
         )
 
-        # Step 2: Handle requests that do not require a tool.
-        if not assistant_message.tool_calls:
-            return assistant_message.content or (
-                "The model did not return a response."
+        tool_calls = getattr(assistant_message, "tool_calls", None) or []
+
+        if not tool_calls:
+            # The model may answer directly without invoking a tool.
+            return (
+                getattr(assistant_message, "content", None)
+                or "The model returned no text and did not request a tool."
             )
 
-        tool_results = []
+        print(f"\nMODEL REQUESTED {len(tool_calls)} TOOL CALL(S)")
 
-        # Step 3: Execute each requested UTCP tool.
-        for tool_call in assistant_message.tool_calls:
-            tool_call_id = tool_call.id
-            llm_tool_name = tool_call.function.name
+        tool_results = await self.execute_tool_calls(assistant_message)
 
-            try:
-                arguments = json.loads(
-                    tool_call.function.arguments or "{}"
-                )
+        print("\nSENDING TOOL RESULTS BACK TO NEBIUS")
+        print("=" * 70)
 
-                if not isinstance(arguments, dict):
-                    raise ValueError(
-                        "Tool arguments must decode to a JSON object."
-                    )
-
-                result = await self.execute_tool(
-                    llm_tool_name=llm_tool_name,
-                    arguments=arguments,
-                )
-
-                result_content = json.dumps(
-                    result,
-                    ensure_ascii=False,
-                    default=str,
-                )
-
-                logger.info(
-                    "UTCP tool execution completed: %s",
-                    llm_tool_name,
-                )
-
-            except Exception as exc:
-                logger.exception(
-                    "UTCP tool execution failed: %s",
-                    llm_tool_name,
-                )
-
-                result_content = json.dumps(
-                    {
-                        "success": False,
-                        "error": str(exc),
-                    }
-                )
-
-            tool_results.append(
-                {
-                    "tool_call_id": tool_call_id,
-                    "content": result_content,
-                }
-            )
-
-        # Step 4: Return actual tool results to the LLM.
-        # The model generates the final natural-language response.
-        return self.llm_client.generate_tool_result_response(
+        final_answer = self.llm_client.generate_tool_result_response(
             assistant_message=assistant_message,
             tool_results=tool_results,
         )
 
+        return final_answer
+
+    async def close(self) -> None:
+        """Close UTCP and Nebius resources safely."""
+
+        if self.utcp_client is not None:
+            try:
+                await self.utcp_client.close()
+            except Exception:
+                logger.exception("Failed to close the UTCP client.")
+            finally:
+                self.utcp_client = None
+
+        if self.llm_client is not None:
+            try:
+                self.llm_client.close()
+            except Exception:
+                logger.exception("Failed to close the Nebius client.")
+
+
 
 async def main() -> None:
-    """Initialize the clients and run the Open Library POC."""
+    """Run an interactive Nebius and UTCP research assistant."""
 
-    llm_client = NebiusLLMClient()
-    utcp_client = None
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+
+    agent = NebiusUTCPAgent()
+
+    print("\n" + "=" * 70)
+    print("       NEBIUS + UTCP INTERACTIVE RESEARCH ASSISTANT")
+    print("=" * 70)
+    print("Powered by Nebius Token Factory and Open Library.")
+    print("\nAvailable operations:")
+    print("  Search for books by topic or keyword")
+    print("  Find books by title or author")
+    print("  Search for authors")
+    print("  Discover book editions")
+    print("\nEnter 'exit' or 'quit' to stop.")
+    print("=" * 70)
 
     try:
-        utcp_client = await UtcpClient.create()
+        # Register the Open Library API once and reuse the client.
+        await agent.initialize()
 
-        agent = NebiusUTCPAgent(
-            llm_client=llm_client,
-            utcp_client=utcp_client,
-        )
+        while True:
+            try:
+                user_query = input("\nYou: ").strip()
 
-        await agent.register_openlibrary()
+                if not user_query:
+                    print("Please enter a query.")
+                    continue
 
-        print("\nAvailable read-only UTCP tools:")
+                if user_query.lower() in {"exit", "quit"}:
+                    print("\nClosing the research assistant.")
+                    break
 
-        for llm_name, tool in agent.registered_tools.items():
-            print(f"- {tool.name}")
-            print(f"  Description: {tool.description}")
+                print("\nAgent: Processing your request...")
 
-        # The supplied discovery output includes a subject lookup
-        # endpoint, but does not establish a free-text book-search tool.
-        # Use a real subject lookup to demonstrate the complete POC.
-        user_query = (
-            "Search Open Library for books about retrieval augmented generation. "
-            "Return the most relevant books, including their titles, authors, "
-            "publication years, and editions where available."
-        )
+                try:
+                    answer = await agent.run(user_query)
 
-        print("\nUser:", user_query)
+                    print("\n" + "-" * 70)
+                    print("ASSISTANT RESPONSE")
+                    print("-" * 70)
+                    print(answer)
+                    print("-" * 70)
 
-        response = await agent.run(user_query)
+                except Exception:
+                    logger.exception("Request processing failed.")
+                    print(
+                        "\nThe request could not be completed. "
+                        "Check the error log and try another query."
+                    )
 
-        print("\nAgent response:")
-        print(response)
+            except EOFError:
+                print("\nInput stream closed. Exiting.")
+                break
+
+            except KeyboardInterrupt:
+                print("\nInterrupted by user. Exiting.")
+                break
 
     except Exception:
-        logger.exception("Nebius UTCP agent failed.")
+        logger.exception("Agent initialization failed.")
         raise
 
     finally:
-        if utcp_client is not None:
-            await utcp_client.close()
-
-        llm_client.close()
+        await agent.close()
 
 
 if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
-
     asyncio.run(main())
+
+
